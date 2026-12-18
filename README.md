@@ -1,171 +1,213 @@
-# stanok — a Claude Code machine on a local model
+# stanok — a deterministic Claude Code machine on a local model
 
-An autonomous "machine": takes a text ticket, solves it in a single TDD session
-(monolithic — no subagents) under deterministic hooks and a container boundary —
-a Kubernetes Job on the local k3s cluster is the ONLY runtime (CC-231 cutover;
-the Docker path was removed by CC-258, closing `specs/RISK-ACCEPTANCES.md` RA-3
-ahead of schedule),
-runs tests through the project's own `scripts/run.sh`, and outputs the result
-to `evidence/<label>/summary.json`.
+**One sentence:** you give stanok a text *ticket*, it runs one autonomous
+Claude Code session against your local model inside a locked-down Kubernetes
+Job, verifies the result itself, and publishes a machine-readable verdict to
+`evidence/<label>/summary.json`.
 
-This is infrastructure. The project code (`src/`, `tests/`, `docs/`) and the tickets
-live in the parent repo (see the README one level up). This repo is a
-pluggable git submodule for any project.
+stanok is **infrastructure only**: it is a pluggable submodule you drop into any
+project. The project's own code, tickets and docs live in the parent repo.
+Domain payloads produced by the machine are deliberately **not published** here
+(policy: *machine domain code is not published* — see
+[`docs/history-sanitization.md`](docs/history-sanitization.md)).
 
-## Requirements
+---
 
-- k3s + `kubectl` (the default machine boundary: worker/fresh Jobs run the
-  machine image, which bakes in Node.js + Claude Code CLI 2.1.88 — hermetic;
-  the tree reaches the Pod as a transport copy, no host bind-mounts).
-  The baked CLI is the pinned PATCHED build (`CLI_JS_SHA` in `setup.sh`): it
-  reads `STANOK_TEMP` as the request temperature — the patch contract is
-  documented in the parent repo's `patches/PATCHES.md` (private checkout —
-  the public clone keeps the `patches/` placeholder only)).
-  k8s is the only runtime (CC-258); an explicit `STANOK_RUNTIME=docker` is
-  refused with ENV-FAIL (rc=16).
-  Whatever runtime the project's `scripts/run.sh` uses
-- A local llama-server, Anthropic-compatible (`STANOK_SERVER_URL`)
-- The parent repo must NOT contain a `CLAUDE.md` above this repo
-  (the control-room role is set via `--append-system-prompt-file`,
-  otherwise the machine auto-loads the parent CLAUDE.md — role leak)
+## How a run works
 
-## Setup
+```mermaid
+flowchart LR
+    T["📄 ticket.md"] --> L["launch.sh"]
+    L --> R["Runner<br/>launcher/"]
+
+    subgraph host["Host machine"]
+        L; R
+        G["Fail-closed gates<br/>clean tree, zones, labels,<br/>role-leak, hidden files"]
+        R --- G
+    end
+
+    R -- "tree + ticket<br/>(git archive → ConfigMap)" --> W
+
+    subgraph cluster["k3s cluster (the ONLY runtime)"]
+        W["Worker Job<br/>one Claude Code session<br/>TDD loop, local model"]
+        F["Fresh-check Job<br/>tests re-run<br/>no network at all"]
+        NP["NetworkPolicy<br/>only the model server<br/>and Opik reachable"]
+        W -. bounded by .- NP
+    end
+
+    W -- "evidence + changes.patch<br/>(one nonce-marked payload)" --> V
+    V["Host verdict pipeline<br/>contract recompute + fresh check"] -- "clean" --> P["📦 evidence/&lt;label&gt;/<br/>summary.json"]
+    V -- "patch lands on the<br/>live tree only when clean" --> LIVE["your working tree"]
+```
+
+### The sequence of one run
+
+```mermaid
+sequenceDiagram
+    participant O as Operator
+    participant H as Host Runner
+    participant W as Worker Job (Pod)
+    participant V as Verifier (run.sh)
+    participant F as Fresh Job (no net)
+
+    O->>H: ./launch.sh run ticket.md label --follow
+    H->>H: gates (rc=13/15/16/21/22/24/26/27)<br/>+ cluster preflight
+    H->>W: transport: tree copy + ticket
+    loop TDD turns (max: local retries)
+        W->>W: Claude turn (SDK session)
+        W->>V: scripts/run.sh test --all (PostToolUse hook)
+        V-->>W: red → next retry turn<br/>green → done
+    end
+    W-->>H: payload: evidence + changes.patch
+    H->>H: contract recompute on a scratch tree<br/>(protected files vs pre-run snapshot)
+    H->>F: fresh Job re-runs the suite on the final tree
+    F-->>H: green / FAIL
+    H->>O: evidence/label/summary.json (host-issued verdict)
+    H->>H: patch applied to the live tree<br/>only on a clean verdict
+```
+
+### Who decides the verdict
+
+The worker Pod **never judges itself**. The host issues the final verdict from
+two independent checks the Pod cannot influence:
+
+```mermaid
+flowchart TD
+    A["Worker's summary"] --> C{"Contract intact?<br/>protected files == snapshot,<br/>tests/ + src/ contain only<br/>declared new files"}
+    C -- "violated" --> CF["CONTRACT-FAIL"]
+    C -- "intact" --> B{"Fresh Job green?<br/>(suite re-run, no network)"}
+    B -- "no" --> FF["FRESH-FAIL"]
+    B -- "yes" --> D["Worker's claim passes through<br/>CLEAN-FIRST / PASS-AFTER-LOCAL-RETRY / ..."]
+    CF --> P["priority: CONTRACT-FAIL > FRESH-FAIL > worker's claims"]
+    FF --> P
+    D --> P
+```
+
+**What PASS means (and doesn't):** `verifier=PASS` says the reference test
+suite is green on the final tree and the tree matches the ticket's declared
+contract. It does **not** certify the implementation is correct — that is the
+ticket's acceptance criteria, a human concern.
+
+---
+
+## Quick start
+
+Requirements:
+
+* **k3s + kubectl** — the only runtime (`STANOK_RUNTIME=docker` is refused,
+  rc=16). The machine image bakes in Node.js + a pinned patched Claude Code
+  CLI; the tree reaches the Pod as a transport copy (no host bind-mounts).
+* **A local Anthropic-compatible inference server** (`STANOK_SERVER_URL`,
+  e.g. llama-server).
+* The parent repo must **not** contain a `CLAUDE.md` above this repo
+  (otherwise the machine auto-loads it — role leak, refused rc=24).
 
 ```bash
-./setup.sh                                   # .venv + claude-agent-sdk + CLI staging + docker image build
-bash hooks/doctor.sh                         # all doctor checks must pass (pytest)
-uv run --directory . pytest launcher/tests_harness --collect-only -q | tail -1  # check count
+./setup.sh            # .venv + claude-agent-sdk + CLI staging + machine image
+bash hooks/doctor.sh  # doctor checks (pytest) — all must pass
 ```
 
 ## Running
 
 ```bash
-./launch.sh run <ticket.md> <label> [--follow] [--local-retries N] [-- extra...]
-# The ticket is resolved against three bases (project root -> machine root -> as given),
-# so the canonical call from the project root is: `./stanok/launch.sh tickets/x.md <label>`.
-# The shim cd's into the machine root (the directory containing launch.sh):
-# the call works from any cwd; --follow with a nonexistent ticket fails
-# immediately (rc=13) instead of spawning a dead detach.
-./launch.sh status <label>      # JSON: running/dead/done/missing
-./launch.sh wait <label> [--timeout N]  # block until terminal, print the status JSON (CC-140)
-./launch.sh stop <label>        # interrupt the run (TERM by pid from .running)
+./launch.sh run <ticket.md> <label> [--follow] [--local-retries N]
+./launch.sh status <label>             # JSON: running/dead/done/missing
+./launch.sh wait <label> [--timeout N] # block until terminal (124 at the 45-min cap)
+./launch.sh stop <label>               # interrupt a running run
 ```
 
-- Runtime: **k8s is the only runtime** (`launcher/k8s.py`: kubectl Jobs — worker
-  Job + fresh-check Job, NetworkPolicy-bounded). An explicit
-  `STANOK_RUNTIME=docker` is refused with ENV-FAIL (rc=16, «docker runtime
-  removed», CC-258).
-- `--follow` — the SOLE background flag: detach to the background, then block
-  until the run is terminal and print its status. One `run --follow` call is
-  both the launch and the verdict notification the supervisor waits on
-  (CC-140/BL-1). Observe a detached launch: `tail -f /tmp/stanok-logs/<label>.launch.log`
-- `--local-retries N` — in-session retry turns on verifier FAIL (default 2)
-- `wait` / `run --follow` exit semantics: `0` on ANY terminal state (done/dead/missing —
-  including a completed-but-failed run), `124` at the 45-min cap. The verdict is read
-  from `evidence/<label>/summary.json`, never from the exit code (decision 2026-10-08:
-  documented as the current contract, not changed; `test_wait_follow` tests this semantics).
+* Tickets resolve against three bases (project root → machine root → as given),
+  so from the project root the canonical call is `./stanok/launch.sh tickets/x.md <label>`.
+* `--follow` is the only background flag: detach, then block until terminal.
+* Exit codes of `run`/`wait`/`--follow`: `0` on **any** terminal state
+  (done/dead/missing — including a failed run), `124` at the time cap.
+  **Always read the verdict from `evidence/<label>/summary.json`, never from
+  the process exit code.**
+* The agent does **not** commit. You commit; the dirty-tree gate (rc=22) means
+  a run only starts on a clean tree, and the Pod works on a copy — your live
+  tree is untouched until a clean verdict applies the patch.
 
-## Triage and environment notes (verified)
+## Exit codes (the `rc` field of summary.json)
 
-- Triage order on a failed run: `evidence/<label>/summary.json` (`rc`, `verifier`,
-  `failures`/`errors`) -> the rc namespace (`ExitCode` docstring in `launcher/exitcodes.py`,
-  gate order in `launcher/cli.py main()`) -> `/tmp/stanok-logs/<label>.launch.log`
-  (read it only when `summary.json` is missing — an aborted run).
-- Running as root is refused by a gate (`launcher/gates.py`, exit 1) — use a regular user.
-- Docker-dependent doctor tests skip with reason `docker not available` when the host
-  has no Docker — expected on a laptop, not a defect.
-- The `jq` stack needs `jq` on the host for the hermetic tests; without it the
-  `run.sh` preflight returns ENV-FAIL (rc=6) — an environment defect, not a red test.
-- In a clone without the supervisor zone (no `CONTEXT.md` / `specs/`), the tests that
-  require those files skip with an explicit reason — nothing to do.
-- rc=22 (dirty tree): commit or stash the changes in this repo before a launch —
-  the gate is fail-closed by design.
-
-## Structure
-
-```
-launch.sh                     — thin shim: exec venv-python launcher/stanok.py
-launcher/                     — the Runner: stanok.py (entry shell) +
-                                functional modules cli/gates/ticket/zones/k8s/
-                                netpol/pod_runner/session/verify/summary/opik/
-                                config/exitcodes/plan/logs + tests_harness/
-                                (the doctor checks as pytest)
-hooks/doctor.sh               — thin pytest wrapper
-.claude/settings.stanok.json  — the machine config (allow/deny tool
-                                permissions; the network boundary is the
-                                NetworkPolicy, not settings — CC-258)
-Dockerfile / setup.sh         — the machine image and environment deployment
-CLAUDE.md                     — the machine role (auto-loaded inside the repo)
-src/ tests/ docs/ scripts/    — the machine working directories
-```
-
-The call chain, the module/ownership map, the coupling design and the
-"where to change what" guide: **`ARCHITECTURE.md`**.
+| rc | Meaning |
+|----|------------------------------------------------------------------|
+| 1  | defect: retries exhausted / contract violation |
+| 13 | ticket problem: not found, header parse error, protected/zone edit refusal, symlink in a writable zone |
+| 15 | invalid label |
+| 16 | ENV-FAIL: infrastructure unavailable (cluster preflight, missing test runner, fresh check unavailable) — call the human |
+| 17 | background child died before writing its `.running` marker |
+| 20 | inference server unavailable / context window too small |
+| 21 | lock held by another run of the same repo |
+| 22 | dirty machine tree — commit or stash first |
+| 24 | role leak: a `CLAUDE.md` above this repo |
+| 26 | hidden/temp files inside src/tests/docs/scripts |
+| 27 | test-config files under `tests/` |
 
 ## Configuration (all via env)
 
-| Variable             | Default                   | What it sets                     |
-|----------------------|---------------------------|----------------------------------|
-| `STANOK_SERVER_URL`  | `http://127.0.0.1:8080`   | inference server                 |
-| `STANOK_MODEL`       | `qwen3.8-flash-next-iq3_xxs` | local model                     |
-| `STANOK_CLAUDE_BIN`  | `claude` (from PATH)      | claude-code binary               |
-| `STANOK_PY`          | `<repo>/.venv/bin/python` | python for the Runner (host-side; the Pod session uses the image python) |
-| `STANOK_REPO`        | `<repo>/stanok`           | machine root (override)          |
-| `STANOK_LOG_DIR`     | `/tmp/stanok-logs`        | session logs + Pod-side verdict staging (published to `evidence/<label>/` by the host) |
-| `STANOK_LOCAL_RETRIES` | `2`                     | in-session retry turns on verifier FAIL |
-| `STANOK_REQUIRED_WINDOW` | env (`P0-launch.sh`, = `$TOK`) | preflight: minimal server `n_ctx` (rc=20 if less) |
-| `STANOK_SKIP_SERVER_CHECK` | unset                   | `1` — skip the preflight `/props` check entirely |
-| `STANOK_OPIK_URL`      | `http://localhost:8080` | Opik backend (trace-count check) |
-| `STANOK_RUNTIME`     | `k8s`                     | runtime switch; `docker` is refused with ENV-FAIL (rc=16) — k8s is the only runtime (CC-258) |
-| `STANOK_DOCKER_IMAGE`| `stanok-machine:latest`   | the machine image (worker/fresh Jobs run it; resolved by digest via the registry) |
-| `STANOK_OPIK_HOST_IP`  | `192.168.122.156`     | Opik backend published host address (netpol template, 2.4) |
-| `STANOK_OPIK_BACKEND_IP` | `172.25.0.250`      | Opik backend container address, post-DNAT (netpol template, 2.4) |
+| Variable | Default | What it sets |
+|---|---|---|
+| `STANOK_SERVER_URL` | `http://127.0.0.1:8080` | inference server (MODEL_IP for the NetworkPolicy is derived from it) |
+| `STANOK_MODEL` | `qwen3.8-flash-next-iq3_xxs` | local model |
+| `STANOK_CLAUDE_BIN` | `claude` (from PATH) | claude-code binary |
+| `STANOK_PY` | `<repo>/.venv/bin/python` | host-side Runner python |
+| `STANOK_REPO` | `<repo>/stanok` | machine root override |
+| `STANOK_LOG_DIR` | `/tmp/stanok-logs` | session logs + Pod-side evidence staging |
+| `STANOK_LOCAL_RETRIES` | `2` | in-session retry turns on verifier FAIL |
+| `STANOK_REQUIRED_WINDOW` | env (`$TOK`) | preflight: minimal server `n_ctx` (rc=20 below) |
+| `STANOK_SKIP_SERVER_CHECK` | unset | `1` — skip the `/props` preflight |
+| `STANOK_RUNTIME` | `k8s` | the only value accepted besides `docker`, which is refused (rc=16) |
+| `STANOK_DOCKER_IMAGE` | `stanok-machine:latest` | machine image (resolved by digest via the registry) |
+| `STANOK_OPIK_URL` | `http://localhost:8080` | Opik backend (host-side trace-count telemetry) |
+| `STANOK_OPIK_HOST_IP` / `STANOK_OPIK_BACKEND_IP` | private-range defaults | rendered into the NetworkPolicy by `launcher/netpol.py` — never hardcoded in the template |
 
-Network (default k8s runtime): the worker Job is bounded by the NetworkPolicy
-`k8s/networkpolicy.yaml.tmpl` — the template carries no addresses; they come
-from configuration (`launcher/config.py` defaults, env overrides
-`STANOK_OPIK_HOST_IP`/`STANOK_OPIK_BACKEND_IP`, MODEL_IP from
-`STANOK_SERVER_URL`) and are rendered by `launcher/netpol.py`
-(`python3 -m launcher.netpol`). Only the model server and the Opik backend are
-reachable; the fresh-check Job runs with no network at all. Re-verified by
-`infra/netpol-smoke.sh`, which renders, applies and probes exactly the rendered
-manifest; the cluster is preflighted before every run (`_preflight_cluster`,
-rc=16 refusal). The Docker-era bridge `stanok-net` + iptables chain STANOK-NET
-(S4) belonged to the Docker path, removed with it (CC-258); its installer
-scripts (`infra/stanok-net.{sh,service}`) were removed 2026-10-10 — the chain
-is operator-managed host infrastructure.
+These are **mechanism defaults, not a deployment**: every address is
+overridable and nothing pins a concrete cluster.
 
-**Mechanism defaults, not a deployment.** The table above describes how the
-Runner resolves configuration, not any specific deployment: the inference host
-and the Opik IPs come from the operator's environment (`MODEL_IP` is derived
-from `STANOK_SERVER_URL` at render time); no concrete cluster address is
-pinned in this repo. The supervisor layer (ticket-level retries,
-stop-conditions) is described in the parent repo's `CLAUDE.supervisor.md`,
-not here. External audits of this repo must fix a SHA (pin or HEAD) and check
-GitHub API contents + raw files at that SHA — not HTML pages or cached
-snippets of different dates.
+### Network boundary
 
-## How it works
+The worker Job is bounded by a NetworkPolicy rendered from
+`k8s/networkpolicy.yaml.tmpl`: **only the model server and the Opik backend
+are reachable** — no internet, no other host services. The fresh-check Job
+runs with a deny-all network. The rendered manifest is pinned by harness tests
+and probed live by `infra/netpol-smoke.sh`.
 
-The full chain (host gates -> container session -> verdict publishing), the
-ownership map, the coupling design and the change guide are in
-**`ARCHITECTURE.md`** — the single source for the architecture description.
-In one line (k8s mode): the Runner passes fail-closed gates (cluster
-preflight included), transports the tracked tree (`git archive HEAD`) plus the
-ticket to a worker Job via a ConfigMap, opens ONE Claude session in the Pod
-working on the transported copy, the TDD red phase is harness-provided by the
-in-process verifier hook, on verifier FAIL the Runner appends an in-session
-retry turn (`--local-retries`); the Pod returns its evidence and a
-`changes.patch`, and the host issues the final verdict — recomputing the
-protected-files contract on the scratch tree (transported tree + `git apply`)
-and re-running the suite in a fresh no-network Job — before publishing to
-`evidence/<label>/summary.json`; the patch lands on the live tree only on a
-clean verdict.
+## Triage a failed run (in this order)
 
-## Commits
+1. `evidence/<label>/summary.json` — `rc`, `verifier`, `probe_result`,
+   `failures`/`errors`.
+2. The rc table above; gate order lives in `launcher/cli.py` (`_launch_gates`).
+3. `/tmp/stanok-logs/<label>.launch.log` — read it only when `summary.json` is
+   missing (an aborted run).
 
-The agent does NOT commit. The Pod has no `.git` from the host at all (the
-tree is a transported copy; the Pod re-inits its own git only to produce
-`changes.patch`, which the patch gate validates — a `.git` component in the
-patch is refused). The operator commits (outside the machine) — the dirty-tree
-gate (rc=22) is the checkpoint: a run starts only on a clean tree.
+Known environment quirks, not defects: Docker-dependent doctor tests skip when
+the host has no Docker; the `jq` stack needs `jq` installed (rc=6 otherwise);
+tests requiring the supervisor zone skip in a bare clone.
+
+## Repository layout
+
+```
+launch.sh                     — thin shim → launcher/stanok.py (entry shell)
+launcher/                     — the Runner: cli/gates/ticket/zones/k8s/netpol/
+                                pod_runner/session/verify/summary/opik/config/
+                                exitcodes/plan/logs + tests_harness/ (tests
+                                including the doctor checks)
+k8s/                          — namespace, worker/fresh Job + NetworkPolicy templates
+hooks/doctor.sh               — pytest wrapper (all doctor checks)
+scripts/run.sh + stacks/      — the test-runner contract + stack registry
+.claude/settings.stanok.json  — machine tool permissions (network boundary is
+                                the NetworkPolicy, not settings)
+CLAUDE.md                     — the machine role (auto-loaded in its session)
+Dockerfile, setup.sh, locks   — hermetic machine image + environment deployment
+docs/                         — this post-mortem and machine docs
+```
+
+## Deeper reading
+
+* **[`ARCHITECTURE.md`](ARCHITECTURE.md)** — the one-page map: the gate chain,
+  module ownership, verdict integrity spec (T3), coupling decisions, and the
+  "where to change what" guide.
+* **[`docs/history-sanitization.md`](docs/history-sanitization.md)** — repo
+  post-mortem: how the 694-commit development history was audited, scrubbed of
+  host-specific residue and consolidated into the single clean snapshot this
+  repo ships.
